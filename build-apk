@@ -1,0 +1,1002 @@
+#!/usr/bin/env bash
+set -e
+mkdir -p guitar_looper/.github/workflows
+cd guitar_looper
+
+# ============================================================ main.py
+cat > main.py <<'PY_MAIN_EOF'
+# -*- coding: utf-8 -*-
+"""Guitar Looper — гитарный лупер: Kivy (UI) + numpy (микс) + AudioRecord/AudioTrack."""
+import os
+import threading
+import time
+import traceback
+from datetime import datetime
+
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.lang import Builder
+from kivy.utils import platform
+
+from looper import Looper
+from audio_backend import make_backend
+
+KV = '''
+#:import dp kivy.metrics.dp
+
+BoxLayout:
+    orientation: 'vertical'
+    padding: dp(10)
+    spacing: dp(6)
+    canvas.before:
+        Color:
+            rgba: 0.06, 0.06, 0.08, 1
+        Rectangle:
+            pos: self.pos
+            size: self.size
+
+    Label:
+        text: 'GUITAR LOOPER'
+        bold: True
+        font_size: '18sp'
+        size_hint_y: None
+        height: dp(24)
+
+    Label:
+        id: status
+        text: 'инициализация...'
+        font_size: '13sp'
+        size_hint_y: None
+        height: dp(34)
+        color: 0.85, 0.9, 1, 1
+
+    ProgressBar:
+        id: level
+        max: 1
+        value: 0
+        size_hint_y: None
+        height: dp(8)
+
+    ProgressBar:
+        id: loopbar
+        max: 1
+        value: 0
+        size_hint_y: None
+        height: dp(14)
+
+    GridLayout:
+        cols: 2
+        spacing: dp(6)
+        size_hint_y: None
+        height: dp(92)
+        Button:
+            id: btn_rec
+            text: 'REC'
+            font_size: '22sp'
+            background_normal: ''
+            background_color: 0.6, 0.15, 0.15, 1
+            on_press: app.press_rec()
+        Button:
+            id: btn_play
+            text: 'PLAY'
+            font_size: '20sp'
+            background_normal: ''
+            background_color: 0.18, 0.42, 0.24, 1
+            on_press: app.press_play()
+
+    GridLayout:
+        cols: 2
+        spacing: dp(6)
+        size_hint_y: None
+        height: dp(46)
+        Button:
+            text: 'UNDO слой'
+            on_press: app.press_undo()
+        Button:
+            text: 'CLEAR'
+            on_press: app.press_clear()
+
+    ScrollView:
+        do_scroll_x: False
+        GridLayout:
+            cols: 2
+            size_hint_y: None
+            height: self.minimum_height
+            row_default_height: dp(42)
+            row_force_default: True
+            spacing: dp(4)
+
+            Label:
+                text: 'Режим'
+            Spinner:
+                id: mode
+                text: 'По темпу'
+                values: ['По темпу', 'Свободно']
+                on_text: app.set_mode(self.text)
+
+            Label:
+                text: 'Долей в лупе'
+            Spinner:
+                id: beats
+                text: '8'
+                values: ['4', '8', '12', '16', '32']
+                on_text: app.set_beats(self.text)
+
+            Label:
+                text: 'Темп: %d BPM' % int(bpm.value)
+            Slider:
+                id: bpm
+                min: 40
+                max: 220
+                step: 1
+                value: 100
+                on_value: app.set_bpm(self.value)
+
+            Label:
+                text: 'Метроном'
+            ToggleButton:
+                id: click
+                state: 'down'
+                text: 'вкл' if self.state == 'down' else 'выкл'
+                on_state: app.set_click(self.state == 'down')
+
+            Label:
+                text: 'Отсчёт (1 такт)'
+            ToggleButton:
+                id: countin
+                state: 'down'
+                text: 'вкл' if self.state == 'down' else 'выкл'
+                on_state: app.set_countin(self.state == 'down')
+
+            Label:
+                text: 'Мониторинг (наушники!)'
+                font_size: '12sp'
+            ToggleButton:
+                id: monitor
+                text: 'вкл' if self.state == 'down' else 'выкл'
+                on_state: app.set_monitor(self.state == 'down')
+
+            Label:
+                text: 'Вход: %.2f' % gin.value
+            Slider:
+                id: gin
+                min: 0
+                max: 3
+                step: 0.05
+                value: 1
+                on_value: app.set_in_gain(self.value)
+
+            Label:
+                text: 'Выход: %.2f' % gout.value
+            Slider:
+                id: gout
+                min: 0
+                max: 1.5
+                step: 0.05
+                value: 1
+                on_value: app.set_out_gain(self.value)
+
+            Label:
+                text: 'Компенсация: %d мс' % int(lat.value)
+                font_size: '12sp'
+            Slider:
+                id: lat
+                min: 0
+                max: 200
+                step: 1
+                value: 0
+                on_value: app.set_latency(self.value)
+
+            Button:
+                text: 'SAVE WAV'
+                on_press: app.press_save()
+            Label:
+                text: 'файл в папке приложения'
+                font_size: '11sp'
+'''
+
+STATE_RU = {
+    'empty': 'пусто — жми REC',
+    'countin': 'отсчёт…',
+    'rec_first': 'запись первого слоя…',
+    'overdub': 'ОВЕРДЖБ',
+    'playing': 'играет',
+    'stopped': 'стоп',
+}
+REC_RU = {
+    'empty': 'REC',
+    'countin': 'СТАРТ',
+    'rec_first': 'ГОТОВО',
+    'overdub': 'КОНЕЦ СЛОЯ',
+    'playing': 'OVERDUB',
+    'stopped': 'OVERDUB',
+}
+
+
+class AudioWorker(threading.Thread):
+    """Чтение -> обработка -> запись. Тактируется блокирующим read()."""
+
+    def __init__(self, backend, looper):
+        super().__init__(daemon=True)
+        self.backend, self.looper = backend, looper
+        self.stop_event = threading.Event()
+        self.ready = False
+        self.error = None
+
+    def run(self):
+        try:
+            if platform == 'android':
+                try:
+                    from jnius import autoclass
+                    autoclass('android.os.Process').setThreadPriority(-16)  # AUDIO
+                except Exception:
+                    pass
+            self.backend.open()
+            self.looper.set_format(self.backend.sr, self.backend.block,
+                                   self.backend.latency_frames)
+            self.ready = True
+            n = self.backend.block
+            while not self.stop_event.is_set():
+                x = self.backend.read(n)
+                y = self.looper.process(x)
+                self.backend.write(y)
+        except Exception:
+            self.error = traceback.format_exc()
+            print(self.error)
+        finally:
+            try:
+                self.backend.close()
+            except Exception:
+                pass
+            self.ready = False
+
+
+class LooperApp(App):
+    def build(self):
+        self.title = 'Guitar Looper'
+        # ВАЖНО: атрибуты создаём ДО загрузки KV (он сразу дёргает app.set_*)
+        self.looper = None
+        self.backend = None
+        self.worker = None
+        self.pending = {}
+        self._perm = (platform != 'android')
+        self._flash = None
+        self._lat_shown = False
+        self.root = Builder.load_string(KV)
+        Clock.schedule_interval(self.update_ui, 1 / 20.)
+        return self.root
+
+    # ---------- жизненный цикл ----------
+    def on_start(self):
+        if platform == 'android':
+            self._keep_screen_on()
+            from android.permissions import request_permissions, Permission
+            request_permissions([Permission.RECORD_AUDIO], self._on_perm)
+
+    def _on_perm(self, permissions, grants):
+        self._perm = bool(grants) and all(grants)
+
+    def _keep_screen_on(self):
+        try:
+            from jnius import autoclass
+            from android.runnable import run_on_ui_thread
+
+            @run_on_ui_thread
+            def apply():
+                PA = autoclass('org.kivy.android.PythonActivity')
+                LP = autoclass('android.view.WindowManager$LayoutParams')
+                PA.mActivity.getWindow().addFlags(LP.FLAG_KEEP_SCREEN_ON)
+            apply()
+        except Exception as e:
+            print('keepon:', e)
+
+    def on_pause(self):
+        self.stop_audio()
+        return True
+
+    def on_resume(self):
+        return True
+
+    def on_stop(self):
+        self.stop_audio()
+
+    # ---------- аудио ----------
+    def start_audio(self):
+        if self.worker is not None:
+            return
+        self.backend = make_backend()
+        if self.looper is None:
+            self.looper = Looper(self.backend.sr, self.backend.block)
+            with self.looper.lock:
+                for k, v in self.pending.items():
+                    setattr(self.looper, k, v)
+        with self.looper.lock:
+            if self.looper.state in ('playing', 'overdub', 'countin', 'rec_first'):
+                self.looper.state = 'stopped' if self.looper.loop is not None else 'empty'
+        self.worker = AudioWorker(self.backend, self.looper)
+        self.worker.start()
+
+    def stop_audio(self):
+        w, self.worker = self.worker, None
+        if w:
+            w.stop_event.set()
+            w.join(timeout=2.0)
+        self.backend = None
+
+    # ---------- настройки ----------
+    def _set(self, **kw):
+        self.pending.update(kw)
+        if self.looper:
+            with self.looper.lock:
+                for k, v in kw.items():
+                    setattr(self.looper, k, v)
+
+    def set_mode(self, t):
+        self._set(mode='tempo' if t == 'По темпу' else 'free')
+
+    def set_beats(self, t):
+        self._set(beats=int(t))
+
+    def set_bpm(self, v):
+        self._set(bpm=float(v))
+
+    def set_click(self, on):
+        self._set(click_on=on)
+
+    def set_countin(self, on):
+        self._set(count_in=on)
+
+    def set_monitor(self, on):
+        self._set(monitor=on)
+
+    def set_in_gain(self, v):
+        self._set(in_gain=float(v))
+
+    def set_out_gain(self, v):
+        self._set(out_gain=float(v))
+
+    def set_latency(self, v):
+        self._set(latency_ms=float(v), latency_auto=False)
+
+    # ---------- кнопки ----------
+    def press_rec(self):
+        if self.looper:
+            self.looper.rec()
+
+    def press_play(self):
+        if self.looper:
+            self.looper.play_stop()
+
+    def press_undo(self):
+        if self.looper:
+            self.looper.undo()
+
+    def press_clear(self):
+        if self.worker and self.worker.error:
+            self.stop_audio()
+            self.flash('Перезапуск аудио…')
+            return
+        if self.looper:
+            self.looper.clear()
+            self.flash('Луп очищен')
+
+    def press_save(self):
+        if not self.looper:
+            return
+        try:
+            d = os.getcwd()
+            if platform == 'android':
+                from jnius import autoclass
+                PA = autoclass('org.kivy.android.PythonActivity')
+                ext = PA.mActivity.getExternalFilesDir(None)
+                if ext:
+                    d = ext.getAbsolutePath()
+            path = os.path.join(d, 'loop_%s.wav' %
+                                datetime.now().strftime('%Y%m%d_%H%M%S'))
+            ok = self.looper.export_wav(path)
+            self.flash('Сохранено: ' + path if ok else 'Луп пуст')
+        except Exception as e:
+            self.flash('Ошибка: %s' % e)
+
+    def flash(self, text, sec=4.0):
+        self._flash = (text, time.time() + sec)
+
+    # ---------- UI ----------
+    def update_ui(self, dt):
+        ids = self.root.ids
+
+        if self._flash and time.time() < self._flash[1]:
+            ids.status.text = self._flash[0]
+            return
+        self._flash = None
+
+        if self.worker and self.worker.error:
+            ids.status.text = 'ОШИБКА: ' + self.worker.error.strip().splitlines()[-1][:80]
+            return
+        if not self._perm:
+            ids.status.text = 'Нет разрешения на микрофон'
+            return
+        if self.worker is None:
+            self.start_audio()
+            return
+        if not self.worker.ready or self.looper is None:
+            ids.status.text = 'запуск аудио…'
+            return
+
+        L = self.looper
+        if not self._lat_shown:
+            ids.lat.value = min(200, max(0, int(L.latency_ms)))
+            self._lat_shown = True
+
+        ids.level.value = min(1.0, L.in_peak * 2.0)
+        ids.loopbar.value = L.progress
+        ids.status.text = '%s | слоёв: %d | луп: %.2f с' % (
+            STATE_RU.get(L.state, L.state), L.layers, L.loop_seconds)
+        ids.btn_rec.text = REC_RU.get(L.state, 'REC')
+        ids.btn_rec.background_color = ((0.85, 0.2, 0.2, 1)
+                                        if L.state in ('rec_first', 'overdub', 'countin')
+                                        else (0.6, 0.15, 0.15, 1))
+        ids.btn_play.text = 'STOP' if L.state in ('playing', 'overdub') else 'PLAY'
+
+
+if __name__ == '__main__':
+    LooperApp().run()
+PY_MAIN_EOF
+
+# ============================================================ looper.py
+cat > looper.py <<'PY_LOOPER_EOF'
+# -*- coding: utf-8 -*-
+"""Движок лупера: первый слой, овердуб, undo, метроном, отсчёт, экспорт WAV."""
+import threading
+import wave
+import numpy as np
+
+
+class Looper:
+    MAX_LOOP_S = 120.0     # предохранитель по памяти
+    MAX_UNDO = 4
+
+    def __init__(self, sr=44100, block=256):
+        self.sr, self.block = int(sr), int(block)
+        self.lock = threading.RLock()
+
+        # настройки (пишутся из UI-потока)
+        self.mode = 'tempo'        # 'tempo' | 'free'
+        self.bpm = 100.0
+        self.beats = 8             # длина лупа в долях
+        self.count_in = True
+        self.click_on = True
+        self.monitor = False
+        self.in_gain = 1.0
+        self.out_gain = 1.0
+        self.latency_ms = 0.0
+        self.latency_auto = True
+
+        self.in_peak = self.out_peak = 0.0
+        self.click = self._make_click()
+        self._clear()
+
+    # ---------------- служебное ----------------
+    def _clear(self):
+        self.loop = None           # np.int16[L]
+        self.pos = 0
+        self.state = 'empty'       # empty|countin|rec_first|overdub|playing|stopped
+        self.layers = 0
+        self._chunks = []
+        self._rec_frames = 0
+        self._pass_frames = 0
+        self._undo = []
+        self._ci_left = 0
+        self._click_cd = 0
+        self._click_off = None
+
+    def _make_click(self):
+        n = max(1, int(self.sr * 0.03))
+        t = np.arange(n, dtype=np.float32) / self.sr
+        return (18000.0 * np.exp(-t * 70.0) *
+                np.sin(2 * np.pi * 1200.0 * t)).astype(np.float32)
+
+    def set_format(self, sr, block, latency_frames=0):
+        with self.lock:
+            sr = int(sr)
+            if sr != self.sr and self.loop is not None:
+                self._clear()      # сменилась частота — старый луп невалиден
+            self.sr, self.block = sr, int(block)
+            self.click = self._make_click()
+            if self.latency_auto:
+                self.latency_ms = round(1000.0 * latency_frames / max(1, sr), 1)
+
+    @property
+    def beat_frames(self):
+        return max(1, int(round(60.0 / max(20.0, self.bpm) * self.sr)))
+
+    def target_frames(self):
+        return max(self.block,
+                   int(round(self.beats * self.beat_frames / self.block)) * self.block)
+
+    @property
+    def loop_frames(self):
+        return 0 if self.loop is None else int(self.loop.size)
+
+    @property
+    def loop_seconds(self):
+        return self.loop_frames / float(self.sr)
+
+    @property
+    def progress(self):
+        n = self.loop_frames
+        return self.pos / n if n else 0.0
+
+    def _snapshot(self):
+        if self.loop is not None:
+            self._undo.append(self.loop.copy())
+            del self._undo[:-self.MAX_UNDO]
+
+    def _click_reset(self):
+        self._click_cd, self._click_off = 0, None
+
+    def _add_click(self, out, period):
+        """Вписываем щелчки метронома в блок out (float32)."""
+        n, i = out.size, 0
+        while i < n:
+            if self._click_off is not None:
+                take = min(n - i, self.click.size - self._click_off)
+                out[i:i + take] += self.click[self._click_off:self._click_off + take]
+                self._click_off += take
+                if self._click_off >= self.click.size:
+                    self._click_off = None
+                i += take
+            else:
+                wait = min(n - i, self._click_cd)
+                self._click_cd -= wait
+                i += wait
+                if self._click_cd <= 0:
+                    self._click_cd = max(1, period)
+                    self._click_off = 0
+
+    def _finish_first(self):
+        if not self._chunks:
+            self.state = 'empty'
+            return
+        data = np.concatenate(self._chunks)
+        self._chunks, self._rec_frames = [], 0
+        if data.size < int(0.2 * self.sr):      # слишком коротко — отмена
+            self._clear()
+            return
+        self.loop = data
+        self.pos, self.layers, self.state = 0, 1, 'playing'
+        self._undo = []
+
+    # ---------------- команды из UI ----------------
+    def rec(self):
+        with self.lock:
+            st = self.state
+            if st == 'empty':
+                if self.mode == 'tempo':
+                    self.loop = np.zeros(self.target_frames(), dtype=np.int16)
+                    self.pos, self.layers, self._undo = 0, 0, []
+                    self._pass_frames = 0
+                    self._click_reset()
+                    if self.count_in:
+                        self._ci_left = 4 * self.beat_frames
+                        self.state = 'countin'
+                    else:
+                        self.state = 'overdub'
+                else:
+                    self._chunks, self._rec_frames = [], 0
+                    self.state = 'rec_first'
+            elif st == 'countin':
+                self.pos, self.state = 0, 'overdub'
+                self._pass_frames = 0
+                self._click_reset()
+            elif st == 'rec_first':
+                self._finish_first()
+            elif st == 'overdub':
+                self.layers += 1
+                self.state = 'playing'
+            elif st in ('playing', 'stopped'):
+                self._snapshot()
+                if st == 'stopped':
+                    self.pos = 0
+                self.state = 'overdub'
+
+    def play_stop(self):
+        with self.lock:
+            st = self.state
+            if st in ('playing', 'overdub'):
+                if st == 'overdub':
+                    self.layers += 1
+                self.state, self.pos = 'stopped', 0
+            elif st == 'stopped':
+                self.state = 'playing'
+            elif st == 'rec_first':
+                self._finish_first()
+            elif st == 'countin':
+                self._clear()
+
+    def undo(self):
+        with self.lock:
+            if self._undo:
+                self.loop = self._undo.pop()
+                self.layers = max(0, self.layers - 1)
+                if self.state == 'overdub':
+                    self.state = 'playing'
+            elif self.layers <= 1:
+                self._clear()
+
+    def clear(self):
+        with self.lock:
+            self._clear()
+
+    def export_wav(self, path):
+        with self.lock:
+            if self.loop is None:
+                return False
+            data, sr = self.loop.tobytes(), self.sr
+        with wave.open(path, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(data)
+        return True
+
+    # ---------------- аудио-поток ----------------
+    def process(self, inp):
+        with self.lock:
+            n = inp.size
+            self.in_peak = float(np.max(np.abs(inp.astype(np.int32)))) / 32768.0
+            x = inp.astype(np.float32) * self.in_gain
+            out = np.zeros(n, dtype=np.float32)
+            st = self.state
+
+            if st == 'countin':
+                if self.click_on:
+                    self._add_click(out, self.beat_frames)
+                if self.monitor:
+                    out += x
+                self._ci_left -= n
+                if self._ci_left <= 0:
+                    self.pos, self.state, st = 0, 'overdub', 'overdub'
+                    self._pass_frames = 0
+                    self._click_reset()
+
+            elif st == 'rec_first':
+                self._chunks.append(inp.copy())
+                self._rec_frames += n
+                if self.monitor:
+                    out += x
+                if self._rec_frames >= int(self.MAX_LOOP_S * self.sr):
+                    self._finish_first()
+
+            elif st in ('playing', 'overdub') and self.loop is not None:
+                L = self.loop.size
+                if self.pos == 0:
+                    self._click_reset()
+
+                idx = (self.pos + np.arange(n)) % L
+                seg = self.loop[idx].astype(np.float32)
+
+                if st == 'overdub':
+                    # компенсация задержки: то, что мы слышим, звучало раньше
+                    comp = int(self.latency_ms * self.sr / 1000.0)
+                    widx = (idx - comp) % L
+                    mixed = np.clip(self.loop[widx].astype(np.float32) + x,
+                                    -32768, 32767)
+                    self.loop[widx] = mixed.astype(np.int16)
+                    out += seg + x
+                else:
+                    out += seg
+
+                self.pos = (self.pos + n) % L
+
+                if st == 'overdub' and self.layers == 0:
+                    self._pass_frames += n
+                    if self._pass_frames >= L:   # первый слой дописан по кругу
+                        self.layers, self.state = 1, 'playing'
+
+                if self.click_on and self.mode == 'tempo':
+                    self._add_click(out, self.beat_frames)
+
+            else:  # empty / stopped
+                if self.monitor:
+                    out += x
+
+            out *= self.out_gain
+            self.out_peak = float(np.max(np.abs(out))) / 32768.0 if n else 0.0
+            return np.clip(out, -32768, 32767).astype(np.int16)
+PY_LOOPER_EOF
+
+# ============================================================ audio_backend.py
+cat > audio_backend.py <<'PY_AUDIO_EOF'
+# -*- coding: utf-8 -*-
+"""
+Полнодуплексный звук.
+Android: AudioRecord + AudioTrack через pyjnius (ByteBuffer — чтобы не путать
+         перегрузки read/write с short[]/byte[]).
+ПК:      sounddevice (для отладки).
+
+Единый API: open() / read(n) -> np.int16[n] / write(np.int16[n]) / close()
+"""
+from array import array
+import numpy as np
+from kivy.utils import platform
+
+
+def _to_bytes(a):
+    """Java byte[] -> bytes: pyjnius в разных версиях отдаёт list/bytes/bytearray."""
+    if isinstance(a, (bytes, bytearray, memoryview)):
+        return bytes(a)
+    try:
+        return array('b', a).tobytes()
+    except OverflowError:
+        return array('B', a).tobytes()
+
+
+class AndroidBackend:
+    name = 'android'
+
+    def __init__(self, sr=44100, block=256):
+        self.sr, self.block = sr, block
+        self.rec = self.trk = None
+        self.latency_frames = 0
+        self._wrap_bytes = None
+
+    def _native_props(self):
+        """Нативные SR/размер буфера устройства — минимальная задержка."""
+        try:
+            from jnius import autoclass, cast
+            PA = autoclass('org.kivy.android.PythonActivity')
+            Context = autoclass('android.content.Context')
+            AM = autoclass('android.media.AudioManager')
+            am = cast('android.media.AudioManager',
+                      PA.mActivity.getSystemService(Context.AUDIO_SERVICE))
+            sr = int(am.getProperty(AM.PROPERTY_OUTPUT_SAMPLE_RATE))
+            bl = int(am.getProperty(AM.PROPERTY_OUTPUT_FRAMES_PER_BUFFER))
+            if 8000 <= sr <= 192000:
+                self.sr = sr
+            if 16 <= bl <= 2048:
+                self.block = bl
+        except Exception as e:
+            print('audio props:', e)
+
+    def open(self):
+        from jnius import autoclass
+        self._native_props()
+
+        AudioRecord = autoclass('android.media.AudioRecord')
+        AudioTrack = autoclass('android.media.AudioTrack')
+        AudioFormat = autoclass('android.media.AudioFormat')
+        AudioSource = autoclass('android.media.MediaRecorder$AudioSource')
+        AudioManager = autoclass('android.media.AudioManager')
+        self._BB = autoclass('java.nio.ByteBuffer')
+
+        sr, block = self.sr, self.block
+        cin, cout = AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_OUT_MONO
+        pcm16 = AudioFormat.ENCODING_PCM_16BIT
+
+        min_in = AudioRecord.getMinBufferSize(sr, cin, pcm16)
+        min_out = AudioTrack.getMinBufferSize(sr, cout, pcm16)
+        if min_in <= 0 or min_out <= 0:
+            raise RuntimeError('Устройство не поддерживает PCM16 @ %d Гц' % sr)
+
+        in_bytes = max(min_in * 2, block * 2 * 4)
+        out_bytes = max(min_out * 2, block * 2 * 6)
+
+        # UNPROCESSED = без AGC/шумодава (важно для гитары), иначе деградируем
+        self.rec = None
+        for src in (getattr(AudioSource, 'UNPROCESSED', 9),
+                    getattr(AudioSource, 'VOICE_RECOGNITION', 6),
+                    AudioSource.MIC):
+            r = AudioRecord(src, sr, cin, pcm16, in_bytes)
+            if r.getState() == AudioRecord.STATE_INITIALIZED:
+                self.rec = r
+                break
+            r.release()
+        if self.rec is None:
+            raise RuntimeError('Не открылся вход (нет разрешения RECORD_AUDIO?)')
+
+        self.trk = AudioTrack(AudioManager.STREAM_MUSIC, sr, cout, pcm16,
+                              out_bytes, AudioTrack.MODE_STREAM)
+        if self.trk.getState() != AudioTrack.STATE_INITIALIZED:
+            raise RuntimeError('Не открылся AudioTrack')
+
+        self._in_buf = self._BB.allocate(block * 2)
+        self.latency_frames = (in_bytes // 2 + out_bytes // 2) // 2
+
+        self.rec.startRecording()
+        self.trk.play()
+
+    def read(self, n):
+        buf = self._in_buf
+        buf.clear()
+        got = self.rec.read(buf, n * 2)          # read(ByteBuffer, int)
+        if got <= 0:
+            return np.zeros(n, dtype=np.int16)
+        raw = _to_bytes(buf.array())
+        a = np.frombuffer(raw, dtype='<i2', count=got // 2).copy()
+        if a.size < n:
+            a = np.pad(a, (0, n - a.size))
+        return a
+
+    def _jbuffer(self, raw):
+        if self._wrap_bytes is None:
+            try:
+                b = self._BB.wrap(raw)           # bytes -> byte[]
+                self._wrap_bytes = True
+                return b
+            except Exception:
+                self._wrap_bytes = False
+        if self._wrap_bytes:
+            return self._BB.wrap(raw)
+        return self._BB.wrap(list(array('b', raw)))
+
+    def write(self, y):
+        raw = y.astype('<i2', copy=False).tobytes()
+        self.trk.write(self._jbuffer(raw), len(raw))   # write(ByteBuffer, int)
+
+    def close(self):
+        for obj, stop in ((self.rec, 'stop'), (self.trk, 'stop')):
+            if obj is None:
+                continue
+            try:
+                getattr(obj, stop)()
+            except Exception:
+                pass
+            try:
+                obj.release()
+            except Exception:
+                pass
+        self.rec = self.trk = None
+
+
+class DesktopBackend:
+    name = 'desktop'
+
+    def __init__(self, sr=44100, block=256):
+        self.sr, self.block = sr, block
+        self.stream = None
+        self.latency_frames = 0
+
+    def open(self):
+        import sounddevice as sd
+        self.stream = sd.Stream(samplerate=self.sr, channels=1, dtype='int16',
+                                blocksize=self.block, latency='low')
+        self.stream.start()
+        self.latency_frames = int(sum(self.stream.latency) * self.sr)
+
+    def read(self, n):
+        data, _ = self.stream.read(n)
+        return data[:, 0].copy()
+
+    def write(self, y):
+        self.stream.write(y.reshape(-1, 1))
+
+    def close(self):
+        if self.stream:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            finally:
+                self.stream = None
+
+
+def make_backend(sr=44100, block=256):
+    if platform == 'android':
+        return AndroidBackend(sr, block)
+    return DesktopBackend(sr, block)
+PY_AUDIO_EOF
+
+# ============================================================ buildozer.spec
+cat > buildozer.spec <<'SPEC_EOF'
+[app]
+title = Guitar Looper
+package.name = guitarlooper
+package.domain = org.example
+
+source.dir = .
+source.include_exts = py,png,jpg,kv,atlas
+source.exclude_dirs = bin,.buildozer,.git,.github,__pycache__,venv
+
+version = 0.1
+
+requirements = python3,kivy==2.3.0,numpy==1.26.4,pyjnius,android
+
+orientation = portrait
+fullscreen = 0
+
+android.permissions = android.permission.RECORD_AUDIO, android.permission.MODIFY_AUDIO_SETTINGS
+android.api = 34
+android.minapi = 24
+android.ndk_api = 24
+android.archs = arm64-v8a, armeabi-v7a
+android.accept_sdk_license = True
+android.allow_backup = True
+
+# раскомментировать, если numpy/kivy не собирается на стабильной ветке:
+# p4a.branch = develop
+
+[buildozer]
+log_level = 2
+warn_on_root = 1
+SPEC_EOF
+
+# ============================================================ CI
+cat > .github/workflows/build.yml <<'YML_EOF'
+name: build-apk
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Системные зависимости
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip autoconf libtool pkg-config \
+            zlib1g-dev libncurses5 libncurses5-dev libffi-dev libssl-dev \
+            automake cmake gettext libltdl-dev
+          pip install -U pip wheel
+          pip install buildozer "cython==0.29.36"
+
+      - name: Сборка APK
+        run: yes | buildozer -v android debug
+
+      - name: Артефакт
+        uses: actions/upload-artifact@v4
+        with:
+          name: guitar-looper-apk
+          path: bin/*.apk
+YML_EOF
+
+# ============================================================ прочее
+cat > requirements-desktop.txt <<'REQ_EOF'
+kivy==2.3.0
+numpy
+sounddevice
+REQ_EOF
+
+cat > .gitignore <<'IGN_EOF'
+__pycache__/
+*.py[cod]
+.buildozer/
+bin/
+venv/
+.venv/
+*.log
+*.wav
+*.apk
+.idea/
+.vscode/
+IGN_EOF
+
+cat > README.md <<'MD_EOF'
+# Guitar Looper (Android, Python/Kivy)
+
+Гитарный лупер: запись первого слоя, овердуб, UNDO, метроном с отсчётом,
+компенсация задержки, экспорт лупа в WAV.
+
+- UI: **Kivy**
+- Звук Android: **AudioRecord / AudioTrack** через **pyjnius** (полный дуплекс)
+- Микширование: **numpy**
+- Сборка APK: **Buildozer** (локально или через GitHub Actions)
+
+## Запуск на ПК (отладка)
+
+```bash
+pip install -r requirements-desktop.txt
+python main.py
